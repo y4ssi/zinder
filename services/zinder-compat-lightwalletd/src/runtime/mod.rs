@@ -439,13 +439,7 @@ fn spawn_tip_change_feed(
     ChainEventWake,
     tokio::task::JoinHandle<()>,
 ) {
-    let (tip_change_watcher, event_sequences, tip_publisher_handle) =
-        spawn_ingest_control_tip_change_feed(ingest_control, cancel.clone());
-    (
-        tip_change_watcher,
-        ChainEventWake::from_event_sequences(event_sequences),
-        tip_publisher_handle,
-    )
+    spawn_ingest_control_tip_change_feed(ingest_control, cancel.clone())
 }
 
 fn with_ingest_mempool<Query>(

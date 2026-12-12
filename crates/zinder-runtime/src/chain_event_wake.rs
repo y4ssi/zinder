@@ -34,7 +34,8 @@ impl ChainEventWake {
     }
 
     /// Returns a wake over the latest chain-event sequence a subscriber
-    /// received. Only sequences sent after this call wake the reader.
+    /// received. Only sequences sent after this call wake the reader, so
+    /// build the wake before the task that sends them starts.
     #[must_use]
     pub fn from_event_sequences(mut event_sequences: watch::Receiver<u64>) -> Self {
         event_sequences.mark_unchanged();
