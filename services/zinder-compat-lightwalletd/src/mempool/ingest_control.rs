@@ -430,7 +430,24 @@ pub fn spawn_ingest_control_tip_change_publisher(
     ingest_control: &AdmittedIngestControl,
     cancel: CancellationToken,
 ) -> (Arc<dyn TipChangeWatcher>, tokio::task::JoinHandle<()>) {
+    let (watcher, _event_sequences, handle) =
+        spawn_ingest_control_tip_change_feed(ingest_control, cancel);
+    (watcher, handle)
+}
+
+/// Spawns the same task as [`spawn_ingest_control_tip_change_publisher`]
+/// and also returns the latest committed event sequence it received, so the
+/// reader's publisher can refresh on the same subscription.
+pub(crate) fn spawn_ingest_control_tip_change_feed(
+    ingest_control: &AdmittedIngestControl,
+    cancel: CancellationToken,
+) -> (
+    Arc<dyn TipChangeWatcher>,
+    watch::Receiver<u64>,
+    tokio::task::JoinHandle<()>,
+) {
     let (tip_sender, tip_receiver) = watch::channel(0_u64);
+    let event_sequences = tip_receiver.clone();
     let watcher = Arc::new(WatchTipChangeWatcher::new(tip_receiver));
     let channel = ingest_control.channel();
     let handle = tokio::spawn(async move {
@@ -443,7 +460,7 @@ pub fn spawn_ingest_control_tip_change_publisher(
             .is_some()
         {}
     });
-    (watcher, handle)
+    (watcher, event_sequences, handle)
 }
 
 async fn run_ingest_control_tip_change_session(
