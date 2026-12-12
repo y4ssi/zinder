@@ -3953,12 +3953,18 @@ fn a_segment_rewritten_after_a_recorded_verification_is_streamed_and_refused_on_
 -> TestResult {
     let root = TempDir::new()?;
     let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    let victim = &entries[2];
+    // A file sealed with fs-verity cannot be opened for writing, so the
+    // victim becomes an identical plain file before the record stamps it.
+    strip_verity_by_replace(
+        &SettledSegmentFilePaths::for_entry(root.path(), victim)?.shielded,
+        false,
+    )?;
     admit_primary_segments(root.path(), &entries)?;
     admit_primary_segments(root.path(), &entries)?;
 
     // Leave the coarse filesystem clock time to move past the last write.
     thread::sleep(Duration::from_millis(50));
-    let victim = &entries[2];
     flip_interior_shielded_payload_byte(root.path(), victim)?;
 
     let refused = admit_primary_segments(root.path(), &entries);
@@ -3976,15 +3982,18 @@ fn a_segment_rewritten_after_a_recorded_verification_is_streamed_and_refused_on_
 fn damage_that_keeps_the_file_stamp_fails_its_reads_and_the_rolling_reverification() -> TestResult {
     let root = TempDir::new()?;
     let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    let victim = &entries[2];
+    let path = SettledSegmentFilePaths::for_entry(root.path(), victim)?.shielded;
+    // A file sealed with fs-verity cannot be opened for writing, so the
+    // victim becomes an identical plain file before the record stamps it.
+    strip_verity_by_replace(&path, false)?;
     // Admission 1 streams everything and admission 2 rolls stride 0.
     admit_primary_segments(root.path(), &entries)?;
     admit_primary_segments(root.path(), &entries)?;
 
     // Damage that leaves the length, inode, and modification time alone, as
     // media corruption would.
-    let victim = &entries[2];
     let modified = flip_interior_shielded_payload_byte(root.path(), victim)?;
-    let path = SettledSegmentFilePaths::for_entry(root.path(), victim)?.shielded;
     fs::OpenOptions::new()
         .write(true)
         .open(&path)?
@@ -4016,5 +4025,104 @@ fn damage_that_keeps_the_file_stamp_fails_its_reads_and_the_rolling_reverificati
         matches!(refused, Err(SettledSegmentsError::Shielded(_))),
         "damaged segment was admitted: {refused:?}"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn record_path(root: &Path) -> std::path::PathBuf {
+    root.join(super::verification_record::SEGMENT_VERIFICATION_RECORD_FILE_NAME)
+}
+
+/// A change of a file's mode or owner keeps the recorded verification.
+///
+/// Such a change moves only the inode change time, as a recursive ownership
+/// change on mount does to every file. The record keys on what a block-level
+/// copy of the volume preserves, so it still vouches for the unchanged bytes.
+#[cfg(unix)]
+#[test]
+fn a_metadata_only_change_keeps_the_recorded_verification() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    for entry in &entries {
+        let path = SettledSegmentFilePaths::for_entry(root.path(), entry)?.shielded;
+        let mode = fs::metadata(&path)?.permissions().mode();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode ^ 0o040))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+    }
+
+    let reopened = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!(
+        (reopened.strides, reopened.streamed, reopened.rolling),
+        (3, 1, 1)
+    );
+    Ok(())
+}
+
+/// A record with inconsistent admission counters is ignored.
+///
+/// A stride that claims a later admission than the record counts could stay
+/// out of the rolling share indefinitely.
+#[cfg(unix)]
+#[test]
+fn a_record_with_inconsistent_admission_counters_streams_every_stride() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    admit_primary_segments(root.path(), &entries)?;
+    let path = record_path(root.path());
+
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let admissions = record["admissions"]
+        .as_u64()
+        .ok_or("record has no admission count")?;
+    record["strides"][2]["verified_in_admission"] = (admissions + 1_000).into();
+    fs::write(&path, serde_json::to_vec(&record)?)?;
+    let future_stride = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!(future_stride.streamed, 3);
+
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    record["admissions"] = u64::MAX.into();
+    fs::write(&path, serde_json::to_vec(&record)?)?;
+    let exhausted = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!(exhausted.streamed, 3);
+    Ok(())
+}
+
+/// An admission that cannot replace the record removes the old one.
+///
+/// The next admission then streams every stride instead of the same rolling
+/// share.
+#[cfg(unix)]
+#[test]
+fn a_failed_record_replacement_removes_the_stale_record() -> TestResult {
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    assert!(record_path(root.path()).is_file());
+
+    let root_dir = VerifiedDir::open_existing(root.path(), &[])?;
+    super::verification_record::settle_record_write(
+        &root_dir,
+        Err(SettledSegmentsError::Io(io::Error::other(
+            "injected record write failure",
+        ))),
+    );
+    assert!(!record_path(root.path()).exists());
+    let after_failure = admit_primary_segments(root.path(), &entries)?;
+    assert_eq!(after_failure.streamed, 3);
+    assert!(record_path(root.path()).is_file());
+
+    // A failure with no record left to remove leaves none.
+    fs::remove_file(record_path(root.path()))?;
+    super::verification_record::settle_record_write(
+        &root_dir,
+        Err(SettledSegmentsError::Io(io::Error::other(
+            "injected record write failure",
+        ))),
+    );
+    assert!(!record_path(root.path()).exists());
     Ok(())
 }
