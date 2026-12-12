@@ -248,6 +248,9 @@ pub fn validate_zebra_indexer_endpoint(
     .map(drop)
 }
 
+/// The port an `https://` indexer URL without an explicit port refers to.
+const HTTPS_DEFAULT_PORT: u16 = 443;
+
 /// Placeholder timeout for [`validate_zebra_indexer_endpoint`], which builds
 /// an endpoint it never connects.
 const ZEBRA_INDEXER_TLS_VALIDATION_TIMEOUT: Duration = Duration::from_secs(1);
@@ -280,11 +283,12 @@ fn zebra_indexer_endpoint(
     let tls = ZebraIndexerTlsConnector::new(target.tls.as_ref(), &target_uri, options)?;
     // tonic accepts an `https` URI only when it runs the TLS handshake
     // itself, so the channel carries the endpoint's `http` form, and
-    // `origin` keeps `https` and the authority on every request.
-    let authority = target_uri
-        .authority()
-        .map_or("", |authority| authority.as_str());
-    let plaintext_form = Endpoint::from_shared(format!("http://{authority}"))
+    // `origin` keeps `https` and the authority on every request. The
+    // connector dials the `http` form, so it names the port explicitly:
+    // without one it would dial 80 instead of the `https` default 443.
+    let host = target_uri.host().unwrap_or_default();
+    let port = target_uri.port_u16().unwrap_or(HTTPS_DEFAULT_PORT);
+    let plaintext_form = Endpoint::from_shared(format!("http://{host}:{port}"))
         .map_err(|error| ZebraTransportError::InvalidEndpoint(error.to_string()))?;
     Ok(ZebraIndexerEndpoint {
         channel: with_indexer_channel_policy(plaintext_form.origin(target_uri), options),
@@ -322,7 +326,13 @@ fn zebra_indexer_client_config(
 ) -> Result<ClientConfig, ZebraTransportError> {
     let mut roots = RootCertStore::empty();
     if let Some(ca_cert) = tls.and_then(|tls| tls.ca_cert.as_ref()) {
-        roots.add_parsable_certificates(load_pem_certificates(ca_cert, "CA certificate")?);
+        // A configured CA is the only trust root, so a certificate it holds
+        // that does not parse is an error, never a silently smaller store.
+        for certificate in load_pem_certificates(ca_cert, "CA certificate")? {
+            roots.add(certificate).map_err(|error| {
+                tls_material_error(ca_cert, "CA certificate", error.to_string())
+            })?;
+        }
     } else {
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
         if roots.is_empty() {
@@ -765,7 +775,10 @@ mod indexer_tls_tests {
 
     use rustls::NamedGroup;
 
-    use super::{ZebraIndexerChannelOptions, zebra_indexer_client_config, zebra_indexer_endpoint};
+    use super::{
+        ZebraIndexerChannelOptions, ZebraTransportError, validate_zebra_indexer_endpoint,
+        zebra_indexer_client_config, zebra_indexer_endpoint,
+    };
     use crate::{NodeIndexerTls, ZebraIndexerSourceTarget};
 
     fn test_tls() -> eyre::Result<NodeIndexerTls> {
@@ -812,6 +825,43 @@ mod indexer_tls_tests {
         let endpoint = zebra_indexer_endpoint(&plaintext, options)?;
         assert!(endpoint.tls.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn https_endpoint_without_a_port_dials_443() -> eyre::Result<()> {
+        let options = ZebraIndexerChannelOptions {
+            connect_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(1),
+        };
+        for (url, host, port) in [
+            ("https://indexer.test", "indexer.test", 443),
+            ("https://[::1]", "[::1]", 443),
+            ("https://indexer.test:8230", "indexer.test", 8230),
+        ] {
+            let target = ZebraIndexerSourceTarget::new(url).with_tls(test_tls()?);
+            let dialed = zebra_indexer_endpoint(&target, options)?
+                .channel
+                .uri()
+                .clone();
+            assert_eq!(dialed.scheme_str(), Some("http"), "{url}");
+            assert_eq!(dialed.host(), Some(host), "{url}");
+            assert_eq!(dialed.port_u16(), Some(port), "{url}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configured_ca_with_an_unparsable_certificate_is_rejected() {
+        let garbage_der =
+            "-----BEGIN CERTIFICATE-----\nAAECAwQFBgcICQ==\n-----END CERTIFICATE-----\n";
+        let tls = NodeIndexerTls::new().with_ca_cert_pem(garbage_der);
+        let target = ZebraIndexerSourceTarget::new("https://indexer.test").with_tls(tls);
+
+        let validated = validate_zebra_indexer_endpoint(&target);
+        assert!(
+            matches!(validated, Err(ZebraTransportError::TlsConfigRejected(_))),
+            "a CA certificate that does not parse must fail validation: {validated:?}"
+        );
     }
 }
 
