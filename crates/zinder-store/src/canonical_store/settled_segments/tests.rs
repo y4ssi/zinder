@@ -3972,7 +3972,7 @@ fn a_segment_rewritten_after_a_recorded_verification_is_streamed_and_refused_on_
         matches!(refused, Err(SettledSegmentsError::Shielded(_))),
         "rewritten segment was admitted: {refused:?}"
     );
-    // The refusal leaves the record unchanged, so every reopen refuses.
+    // A refused admission writes no record, so every reopen streams and refuses.
     assert!(admit_primary_segments(root.path(), &entries).is_err());
     Ok(())
 }
@@ -4091,38 +4091,167 @@ fn a_record_with_inconsistent_admission_counters_streams_every_stride() -> TestR
     Ok(())
 }
 
-/// An admission that cannot replace the record removes the old one.
+#[cfg(unix)]
+fn injected_record_failure() -> SettledSegmentsError {
+    SettledSegmentsError::Io(io::Error::other("injected record failure"))
+}
+
+#[cfg(unix)]
+fn admit_primary_segments_with_record_io(
+    root: &Path,
+    entries: &[SettledSegmentIndexEntry],
+    record_io: super::verification_record::RecordIo,
+) -> Result<super::verification_record::PrimarySegmentAdmission, SettledSegmentsError> {
+    let cache = SettledSegmentReaderCache::with_admitted_corpus(root, entries)?;
+    super::verification_record::verify_primary_segments_with_record_io(
+        root,
+        RECORD_TEST_DATABASE,
+        entries,
+        &cache,
+        record_io,
+    )
+}
+
+/// A record that admission cannot remove vouches for nothing.
 ///
-/// The next admission then streams every stride instead of the same rolling
-/// share.
+/// Regression: when an admission could neither replace nor remove the
+/// record, the old record stayed readable, and every later admission skipped
+/// all strides but the same rolling share.
 #[cfg(unix)]
 #[test]
-fn a_failed_record_replacement_removes_the_stale_record() -> TestResult {
+fn a_record_that_cannot_be_removed_vouches_for_nothing() -> TestResult {
+    use super::verification_record::RecordIo;
+
     let root = TempDir::new()?;
     let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
     admit_primary_segments(root.path(), &entries)?;
-    assert!(record_path(root.path()).is_file());
+    let stuck = RecordIo {
+        remove: |_| Err(injected_record_failure()),
+        write: |_, _| Err(injected_record_failure()),
+    };
 
-    let root_dir = VerifiedDir::open_existing(root.path(), &[])?;
-    super::verification_record::settle_record_write(
-        &root_dir,
-        Err(SettledSegmentsError::Io(io::Error::other(
-            "injected record write failure",
-        ))),
-    );
+    for _ in 0..3 {
+        let admission = admit_primary_segments_with_record_io(root.path(), &entries, stuck)?;
+        assert_eq!((admission.streamed, admission.rolling), (3, 0));
+        assert!(record_path(root.path()).is_file());
+    }
+    Ok(())
+}
+
+/// An admission that relies on the record removes it first, so a failed
+/// write of the next record leaves none, and the next admission streams
+/// every stride.
+#[cfg(unix)]
+#[test]
+fn a_failed_record_write_leaves_no_record() -> TestResult {
+    use super::verification_record::RecordIo;
+
+    let root = TempDir::new()?;
+    let entries = seal_multi_test_strides(root.path(), 3, 4, all_modules())?;
+    admit_primary_segments(root.path(), &entries)?;
+    let unwritable = RecordIo {
+        write: |_, _| Err(injected_record_failure()),
+        ..RecordIo::FILESYSTEM
+    };
+
+    let skipping = admit_primary_segments_with_record_io(root.path(), &entries, unwritable)?;
+    assert_eq!((skipping.streamed, skipping.rolling), (1, 1));
     assert!(!record_path(root.path()).exists());
     let after_failure = admit_primary_segments(root.path(), &entries)?;
     assert_eq!(after_failure.streamed, 3);
     assert!(record_path(root.path()).is_file());
+    Ok(())
+}
 
-    // A failure with no record left to remove leaves none.
-    fs::remove_file(record_path(root.path()))?;
-    super::verification_record::settle_record_write(
-        &root_dir,
-        Err(SettledSegmentsError::Io(io::Error::other(
-            "injected record write failure",
-        ))),
-    );
-    assert!(!record_path(root.path()).exists());
+/// Admission numbers of the record in `root` that last streamed each stride,
+/// by stride start height.
+#[cfg(unix)]
+fn recorded_verification_admissions(
+    root: &Path,
+) -> Result<std::collections::BTreeMap<u64, u64>, Box<dyn std::error::Error>> {
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(record_path(root))?)?;
+    record["strides"]
+        .as_array()
+        .ok_or("record has no strides")?
+        .iter()
+        .map(|stride| {
+            Ok((
+                stride["start_height"]
+                    .as_u64()
+                    .ok_or("stride has no start")?,
+                stride["verified_in_admission"]
+                    .as_u64()
+                    .ok_or("stride has no admission")?,
+            ))
+        })
+        .collect()
+}
+
+/// Every unchanged stride streams again within
+/// `ROLLING_REVERIFICATION_DIVISOR` reopens, with as many strides as the
+/// divisor and with one more, which doubles the rolling share.
+#[cfg(unix)]
+#[test]
+fn every_unchanged_stride_streams_again_within_the_rolling_bound() -> TestResult {
+    use super::verification_record::ROLLING_REVERIFICATION_DIVISOR;
+
+    let bound = u32::try_from(ROLLING_REVERIFICATION_DIVISOR)?;
+    for stride_count in [bound, bound + 1] {
+        let root = TempDir::new()?;
+        let entries = seal_multi_test_strides(root.path(), stride_count, 4, all_modules())?;
+        admit_primary_segments(root.path(), &entries)?;
+        let share = entries.len().div_ceil(ROLLING_REVERIFICATION_DIVISOR);
+
+        for _ in 0..bound {
+            let reopened = admit_primary_segments(root.path(), &entries)?;
+            assert_eq!(
+                (reopened.streamed, reopened.rolling),
+                (share, share),
+                "{stride_count} strides"
+            );
+        }
+        let last_streamed = recorded_verification_admissions(root.path())?;
+        assert_eq!(last_streamed.len(), entries.len());
+        assert!(
+            last_streamed.values().all(|admission| *admission > 1),
+            "{stride_count} strides: a stride was not streamed again within {bound} reopens: {last_streamed:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Damage that keeps the file stamp of the stride the rolling share reaches
+/// last is refused within `ROLLING_REVERIFICATION_DIVISOR` reopens.
+#[cfg(unix)]
+#[test]
+fn stamp_preserving_damage_is_refused_within_the_rolling_bound() -> TestResult {
+    use super::verification_record::ROLLING_REVERIFICATION_DIVISOR;
+
+    let bound = u32::try_from(ROLLING_REVERIFICATION_DIVISOR)?;
+    for (stride_count, refused_on_reopen) in [(bound, bound), (bound + 1, bound / 2 + 1)] {
+        let root = TempDir::new()?;
+        let entries = seal_multi_test_strides(root.path(), stride_count, 4, all_modules())?;
+        // The rolling share takes strides in height order among equals, so
+        // the highest stride is reached last.
+        let victim = entries.last().ok_or("no strides")?;
+        let path = SettledSegmentFilePaths::for_entry(root.path(), victim)?.shielded;
+        strip_verity_by_replace(&path, false)?;
+        admit_primary_segments(root.path(), &entries)?;
+
+        let modified = flip_interior_shielded_payload_byte(root.path(), victim)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+
+        let mut refused = None;
+        for reopen in 1..=bound {
+            if admit_primary_segments(root.path(), &entries).is_err() {
+                refused = Some(reopen);
+                break;
+            }
+        }
+        assert_eq!(refused, Some(refused_on_reopen), "{stride_count} strides");
+    }
     Ok(())
 }

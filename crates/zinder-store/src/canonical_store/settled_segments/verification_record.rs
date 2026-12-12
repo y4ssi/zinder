@@ -31,10 +31,12 @@
 //!
 //! The record is only an optimization: a record that is missing, unreadable,
 //! of another version, written for another database, or whose admission
-//! counters are inconsistent streams everything, as before. When an
-//! admission cannot replace the record, it removes the old one, so the next
-//! admission streams everything instead of repeating the same rolling share.
-//! Reads never rely on it. Without kernel `fs-verity` every served
+//! counters are inconsistent streams everything, as before. Admission removes
+//! the record, durably, before it lets the record skip any stride, and
+//! streams everything when it cannot. Only the admission that succeeds writes
+//! the next record, so a record that a failed replacement would leave behind
+//! cannot make later admissions repeat the same rolling share. Reads never
+//! rely on it. Without kernel `fs-verity` every served
 //! segment read verifies the payload it returns against the authenticated
 //! index, and with it the kernel verifies every page it reads.
 
@@ -77,16 +79,54 @@ pub(crate) fn verify_primary_segments_into_cache(
     entries: &[SettledSegmentIndexEntry],
     cache: &SettledSegmentReaderCache,
 ) -> Result<PrimarySegmentAdmission, SettledSegmentsError> {
+    verify_primary_segments_with_record_io(
+        store_root,
+        database_identity,
+        entries,
+        cache,
+        RecordIo::FILESYSTEM,
+    )
+}
+
+/// How admission removes and writes the record. Tests inject failures here.
+#[derive(Clone, Copy)]
+pub(super) struct RecordIo {
+    pub(super) remove: fn(&VerifiedDir) -> Result<(), SettledSegmentsError>,
+    pub(super) write:
+        fn(&SegmentVerificationRecord, &VerifiedDir) -> Result<(), SettledSegmentsError>,
+}
+
+impl RecordIo {
+    pub(super) const FILESYSTEM: Self = Self {
+        remove: SegmentVerificationRecord::remove,
+        write: SegmentVerificationRecord::write,
+    };
+}
+
+pub(super) fn verify_primary_segments_with_record_io(
+    store_root: &Path,
+    database_identity: &[u8],
+    entries: &[SettledSegmentIndexEntry],
+    cache: &SettledSegmentReaderCache,
+    record_io: RecordIo,
+) -> Result<PrimarySegmentAdmission, SettledSegmentsError> {
     let root_dir = VerifiedDir::open_existing(store_root, &[])?;
     let plan = SegmentScanPlan::from_record(
-        SegmentVerificationRecord::read(&root_dir, database_identity),
+        take_record(&root_dir, database_identity, record_io.remove),
         entries,
     );
     let outcomes =
         verify_pinned_segments_into_cache_with_plan(store_root, entries, false, cache, &plan)?;
     let record =
         SegmentVerificationRecord::after_admission(database_identity, entries, &outcomes, &plan);
-    settle_record_write(&root_dir, record.write(&root_dir));
+    if let Err(error) = (record_io.write)(&record, &root_dir) {
+        tracing::warn!(
+            target: "zinder::store",
+            event = "segment_verification_record_not_written",
+            %error,
+            "could not record the settled segment verification, so the next admission streams every segment"
+        );
+    }
     let admission = PrimarySegmentAdmission {
         strides: entries.len(),
         streamed: outcomes
@@ -107,26 +147,32 @@ pub(crate) fn verify_primary_segments_into_cache(
     Ok(admission)
 }
 
-/// Handles the outcome of replacing the record after an admission.
+/// Reads the record and removes it from the store root before admission
+/// relies on it.
 ///
-/// A stale record would make the next admission pick the same rolling share
-/// again, so it must not outlive a failed replacement: the old record is
-/// removed and the next admission streams every segment.
-pub(super) fn settle_record_write(
-    store_root: &VerifiedDir,
-    written: Result<(), SettledSegmentsError>,
-) {
-    let Err(error) = written else {
-        return;
-    };
-    let removed = SegmentVerificationRecord::remove(store_root);
-    tracing::warn!(
-        target: "zinder::store",
-        event = "segment_verification_record_not_written",
-        %error,
-        stale_record_removed = removed.is_ok(),
-        "could not record the settled segment verification, so the next admission streams every segment"
-    );
+/// Only the admission that succeeds writes the next record. A record left
+/// on disk while admission skips strides would, if that admission could not
+/// replace it, make the next admission pick the same rolling share again.
+/// So a record that cannot be removed vouches for nothing, and admission
+/// streams every segment.
+fn take_record(
+    root_dir: &VerifiedDir,
+    database_identity: &[u8],
+    remove: fn(&VerifiedDir) -> Result<(), SettledSegmentsError>,
+) -> Option<SegmentVerificationRecord> {
+    let record = SegmentVerificationRecord::read(root_dir, database_identity)?;
+    match remove(root_dir) {
+        Ok(()) => Some(record),
+        Err(error) => {
+            tracing::warn!(
+                target: "zinder::store",
+                event = "segment_verification_record_not_removed",
+                %error,
+                "could not remove the settled segment verification record before relying on it, so admission streams every segment"
+            );
+            None
+        }
+    }
 }
 
 /// File name of the record in the canonical store root.
@@ -393,7 +439,8 @@ impl SegmentVerificationRecord {
                 .all(|stride| stride.verified_in_admission <= self.admissions)
     }
 
-    /// Removes the record from `store_root`, if there is one.
+    /// Removes the record from `store_root`, if there is one, and syncs the
+    /// directory so that the removal survives a crash.
     fn remove(store_root: &VerifiedDir) -> Result<(), SettledSegmentsError> {
         match store_root.unlink_file(SEGMENT_VERIFICATION_RECORD_FILE_NAME) {
             Err(SettledSegmentsError::Io(error))
@@ -401,7 +448,8 @@ impl SegmentVerificationRecord {
             {
                 Ok(())
             }
-            outcome => outcome,
+            Err(error) => Err(error),
+            Ok(()) => store_root.sync(),
         }
     }
 

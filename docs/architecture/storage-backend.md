@@ -238,8 +238,10 @@ the device ID and the inode change time, so a store restored from a
 block-level volume snapshot, or a recursive ownership change on mount, keeps
 the record; a file-by-file copy gets new inodes and streams again. A missing,
 unreadable, or foreign record, or one whose admission counters are
-inconsistent, streams everything, and an admission that cannot replace the
-record removes it. Reads never rely on the record: without kernel `fs-verity`
+inconsistent, streams everything. Admission removes the record before it
+relies on it and streams everything when it cannot, and only an admission
+that succeeds writes the next one, so a record that cannot be replaced never
+makes later reopens repeat the same rolling share. Reads never rely on the record: without kernel `fs-verity`
 every settled read verifies the payload it returns against the authenticated
 index. Cold checkpoint admission and cold certification ignore the record and
 always stream.
